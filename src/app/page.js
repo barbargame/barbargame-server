@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import * as XLSX from 'xlsx';
 
+const MAX_PRODUCT_IMAGES = 8;
+
 const EMPTY_PRODUCT_FORM = {
   id: null,
   sku: '',
@@ -14,6 +16,7 @@ const EMPTY_PRODUCT_FORM = {
   wholesale_min_qty: 0,
   wholesale_price: '',
   thumbnail_url: '',
+  image_urls: [],
   file_r2_key: '',
   stock_count: 0,
   is_active: true,
@@ -25,6 +28,27 @@ const QUICK_REPLIES = [
   'Mohon kirimkan screenshot kendalanya di sini agar langsung admin bantu cek.',
   'Terima kasih sudah berbelanja di BarbarGame Store!',
 ];
+
+function extractProductImages(prod) {
+  const rawList = Array.isArray(prod?.image_urls) && prod.image_urls.length > 0
+    ? prod.image_urls
+    : Array.isArray(prod?.gallery_urls)
+      ? prod.gallery_urls
+      : [];
+
+  const cleaned = rawList
+    .filter((u) => typeof u === 'string' && u.trim().length > 0)
+    .map((u) => u.trim());
+
+  if (prod?.thumbnail_url && typeof prod.thumbnail_url === 'string' && prod.thumbnail_url.trim()) {
+    const thumb = prod.thumbnail_url.trim();
+    if (!cleaned.includes(thumb)) {
+      cleaned.unshift(thumb);
+    }
+  }
+
+  return Array.from(new Set(cleaned)).slice(0, MAX_PRODUCT_IMAGES);
+}
 
 export default function AdminDashboardPage() {
   // Autentikasi Admin
@@ -226,6 +250,17 @@ export default function AdminDashboardPage() {
     e.preventDefault();
     setSavingProduct(true);
     try {
+      const currentImages = extractProductImages(productForm);
+      const finalThumbnail =
+        (productForm.thumbnail_url && productForm.thumbnail_url.trim()) ||
+        currentImages[0] ||
+        null;
+
+      if (finalThumbnail && !currentImages.includes(finalThumbnail)) {
+        currentImages.unshift(finalThumbnail);
+      }
+      const trimmedImages = currentImages.slice(0, MAX_PRODUCT_IMAGES);
+
       const payload = {
         sku: productForm.sku,
         name: productForm.name,
@@ -235,7 +270,9 @@ export default function AdminDashboardPage() {
         price: Number(productForm.price || 0),
         wholesale_min_qty: Number(productForm.wholesale_min_qty || 0),
         wholesale_price: productForm.wholesale_price ? Number(productForm.wholesale_price) : null,
-        thumbnail_url: productForm.thumbnail_url || null,
+        thumbnail_url: finalThumbnail,
+        image_urls: trimmedImages,
+        gallery_urls: trimmedImages,
         file_r2_key: productForm.file_r2_key || null,
         stock_count: Number(productForm.stock_count || 0),
         is_active: Boolean(productForm.is_active),
@@ -276,19 +313,86 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleProductAssetUpload = async (e, targetType) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadingField(targetType);
+  // Upload Banyak Foto Produk Sekaligus (Maks. 8 Foto)
+  const handleProductImagesUpload = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const existing = extractProductImages(productForm);
+    const remainingSlots = MAX_PRODUCT_IMAGES - existing.length;
+    if (remainingSlots <= 0) {
+      showToast(`Maksimal ${MAX_PRODUCT_IMAGES} foto per produk sudah tercapai.`, 'error');
+      return;
+    }
+
+    const batch = files.slice(0, remainingSlots);
+    if (files.length > remainingSlots) {
+      showToast(
+        `Hanya ${remainingSlots} foto tambahan yang diunggah (maks. ${MAX_PRODUCT_IMAGES} foto per produk).`,
+        'success'
+      );
+    }
+
+    setUploadingField('thumbnail');
     try {
-      const folder = targetType === 'thumbnail' ? 'products' : 'digital-files';
-      const uploaded = await uploadFileToR2(file, folder);
-      if (targetType === 'thumbnail') {
-        setProductForm((prev) => ({ ...prev, thumbnail_url: uploaded.publicUrl }));
-      } else {
-        setProductForm((prev) => ({ ...prev, file_r2_key: uploaded.key }));
+      const uploadedUrls = [];
+      for (const file of batch) {
+        const uploaded = await uploadFileToR2(file, 'products');
+        if (uploaded?.publicUrl) {
+          uploadedUrls.push(uploaded.publicUrl);
+        }
       }
-      showToast('File berhasil diunggah ke Cloudflare R2.');
+
+      const nextImages = Array.from(new Set([...existing, ...uploadedUrls])).slice(
+        0,
+        MAX_PRODUCT_IMAGES
+      );
+
+      setProductForm((prev) => ({
+        ...prev,
+        image_urls: nextImages,
+        thumbnail_url: prev.thumbnail_url || nextImages[0] || '',
+      }));
+
+      showToast(`${uploadedUrls.length} foto berhasil diunggah ke Cloudflare R2.`);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      setUploadingField('');
+    }
+  };
+
+  const handleRemoveProductImage = (urlToRemove) => {
+    setProductForm((prev) => {
+      const currentList = extractProductImages(prev);
+      const nextList = currentList.filter((u) => u !== urlToRemove);
+      const nextThumb =
+        prev.thumbnail_url === urlToRemove ? nextList[0] || '' : prev.thumbnail_url || nextList[0] || '';
+      return {
+        ...prev,
+        image_urls: nextList,
+        thumbnail_url: nextThumb,
+      };
+    });
+  };
+
+  const handleSetMainProductImage = (url) => {
+    setProductForm((prev) => ({
+      ...prev,
+      thumbnail_url: url,
+    }));
+  };
+
+  const handleProductDigitalUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingField('digital');
+    try {
+      const uploaded = await uploadFileToR2(file, 'digital-files');
+      setProductForm((prev) => ({ ...prev, file_r2_key: uploaded.key }));
+      showToast('File digital berhasil diunggah ke Cloudflare R2.');
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -342,19 +446,24 @@ export default function AdminDashboardPage() {
       const rawRows = XLSX.utils.sheet_to_json(sheet);
 
       const mapped = rawRows
-        .map((r) => ({
-          sku: r.SKU || r.sku,
-          name: r.Nama_Produk || r.name || r.Nama,
-          category: r.Kategori || r.category || 'Umum',
-          price: Number(r.Harga || r.price || 0),
-          wholesale_price: Number(r.Harga_Grosir || r.wholesale_price || 0) || null,
-          wholesale_min_qty: Number(r.Min_Grosir || r.wholesale_min_qty || 0),
-          description: r.Deskripsi || r.description || '',
-          delivery_type: r.Tipe_Pengiriman || r.delivery_type || 'voucher_code',
-          stock_count: Number(r.Stok || r.stock_count || 0),
-          thumbnail_url: r.URL_Foto || r.thumbnail_url || null,
-          is_active: true,
-        }))
+        .map((r) => {
+          const thumb = r.URL_Foto || r.thumbnail_url || null;
+          return {
+            sku: r.SKU || r.sku,
+            name: r.Nama_Produk || r.name || r.Nama,
+            category: r.Kategori || r.category || 'Umum',
+            price: Number(r.Harga || r.price || 0),
+            wholesale_price: Number(r.Harga_Grosir || r.wholesale_price || 0) || null,
+            wholesale_min_qty: Number(r.Min_Grosir || r.wholesale_min_qty || 0),
+            description: r.Deskripsi || r.description || '',
+            delivery_type: r.Tipe_Pengiriman || r.delivery_type || 'voucher_code',
+            stock_count: Number(r.Stok || r.stock_count || 0),
+            thumbnail_url: thumb,
+            image_urls: thumb ? [thumb] : [],
+            gallery_urls: thumb ? [thumb] : [],
+            is_active: true,
+          };
+        })
         .filter((item) => item.sku && item.name);
 
       if (mapped.length === 0) {
@@ -398,6 +507,11 @@ export default function AdminDashboardPage() {
         const uploaded = await uploadFileToR2(file, 'products');
         const matchedProd = products.find((p) => p.sku.toUpperCase() === skuFromFile);
         if (matchedProd) {
+          const existingImgs = extractProductImages(matchedProd);
+          const mergedImgs = Array.from(new Set([uploaded.publicUrl, ...existingImgs])).slice(
+            0,
+            MAX_PRODUCT_IMAGES
+          );
           itemsToUpdate.push({
             sku: matchedProd.sku,
             name: matchedProd.name,
@@ -407,6 +521,8 @@ export default function AdminDashboardPage() {
             delivery_type: matchedProd.delivery_type,
             stock_count: matchedProd.stock_count,
             thumbnail_url: uploaded.publicUrl,
+            image_urls: mergedImgs,
+            gallery_urls: mergedImgs,
           });
         }
       }
@@ -757,6 +873,7 @@ export default function AdminDashboardPage() {
   // RENDER: DASBOR UTAMA WEB ADMIN
   // ============================================================================
   const totalPages = Math.max(1, Math.ceil(totalProducts / 25));
+  const formImages = extractProductImages(productForm);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -906,93 +1023,105 @@ export default function AdminDashboardPage() {
                       </td>
                     </tr>
                   ) : (
-                    products.map((prod) => (
-                      <tr key={prod.id} className="hover:bg-slate-800/40">
-                        <td className="p-3">
-                          {prod.thumbnail_url ? (
-                            <img
-                              src={prod.thumbnail_url}
-                              alt={prod.name}
-                              className="w-11 h-11 rounded-lg object-cover bg-slate-800"
-                            />
-                          ) : (
-                            <div className="w-11 h-11 rounded-lg bg-slate-800 flex items-center justify-center text-[10px] text-slate-500">
-                              No Img
-                            </div>
-                          )}
-                        </td>
-                        <td className="p-3">
-                          <div className="font-mono text-[11px] text-emerald-400">{prod.sku}</div>
-                          <div className="font-semibold text-slate-100">{prod.name}</div>
-                          {!prod.is_active && (
-                            <span className="text-[10px] bg-red-950 text-red-300 px-1.5 py-0.5 rounded">
-                              Nonaktif
+                    products.map((prod) => {
+                      const prodImgs = extractProductImages(prod);
+                      return (
+                        <tr key={prod.id} className="hover:bg-slate-800/40">
+                          <td className="p-3">
+                            {prod.thumbnail_url ? (
+                              <div className="relative inline-block">
+                                <img
+                                  src={prod.thumbnail_url}
+                                  alt={prod.name}
+                                  className="w-12 h-12 rounded-lg object-contain bg-slate-800 border border-slate-700"
+                                />
+                                {prodImgs.length > 1 && (
+                                  <span className="absolute -bottom-1 -right-1 bg-emerald-700 text-white text-[9px] font-bold px-1 rounded">
+                                    {prodImgs.length}x
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="w-12 h-12 rounded-lg bg-slate-800 flex items-center justify-center text-[10px] text-slate-500">
+                                No Img
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-3">
+                            <div className="font-mono text-[11px] text-emerald-400">{prod.sku}</div>
+                            <div className="font-semibold text-slate-100">{prod.name}</div>
+                            {!prod.is_active && (
+                              <span className="text-[10px] bg-red-950 text-red-300 px-1.5 py-0.5 rounded">
+                                Nonaktif
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 text-slate-300">{prod.category}</td>
+                          <td className="p-3 font-semibold text-slate-100">
+                            Rp {Number(prod.price).toLocaleString('id-ID')}
+                          </td>
+                          <td className="p-3 text-slate-300">{prod.delivery_type}</td>
+                          <td className="p-3">
+                            <span
+                              className={`font-bold px-2 py-0.5 rounded ${
+                                prod.stock_count > 0
+                                  ? 'bg-emerald-950 text-emerald-300'
+                                  : 'bg-red-950 text-red-300'
+                              }`}
+                            >
+                              {prod.stock_count}
                             </span>
-                          )}
-                        </td>
-                        <td className="p-3 text-slate-300">{prod.category}</td>
-                        <td className="p-3 font-semibold text-slate-100">
-                          Rp {Number(prod.price).toLocaleString('id-ID')}
-                        </td>
-                        <td className="p-3 text-slate-300">{prod.delivery_type}</td>
-                        <td className="p-3">
-                          <span
-                            className={`font-bold px-2 py-0.5 rounded ${
-                              prod.stock_count > 0
-                                ? 'bg-emerald-950 text-emerald-300'
-                                : 'bg-red-950 text-red-300'
-                            }`}
-                          >
-                            {prod.stock_count}
-                          </span>
-                        </td>
-                        <td className="p-3 text-amber-400">
-                          ★ {Number(prod.rating_avg || 0).toFixed(1)} ({prod.review_count || 0})
-                        </td>
-                        <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
-                          {prod.delivery_type === 'voucher_code' && (
+                          </td>
+                          <td className="p-3 text-amber-400">
+                            ★ {Number(prod.rating_avg || 0).toFixed(1)} ({prod.review_count || 0})
+                          </td>
+                          <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                            {prod.delivery_type === 'voucher_code' && (
+                              <button
+                                onClick={() => {
+                                  setStockModalProduct(prod);
+                                  setCodesText('');
+                                }}
+                                className="bg-amber-600/20 border border-amber-600/50 text-amber-300 hover:bg-amber-600/30 px-2.5 py-1 rounded"
+                              >
+                                + Kode
+                              </button>
+                            )}
                             <button
                               onClick={() => {
-                                setStockModalProduct(prod);
-                                setCodesText('');
+                                const imgs = extractProductImages(prod);
+                                setProductForm({
+                                  id: prod.id,
+                                  sku: prod.sku,
+                                  name: prod.name,
+                                  category: prod.category,
+                                  description: prod.description || '',
+                                  delivery_type: prod.delivery_type,
+                                  price: prod.price,
+                                  wholesale_min_qty: prod.wholesale_min_qty || 0,
+                                  wholesale_price: prod.wholesale_price || '',
+                                  thumbnail_url: prod.thumbnail_url || imgs[0] || '',
+                                  image_urls: imgs,
+                                  file_r2_key: prod.file_r2_key || '',
+                                  stock_count: prod.stock_count,
+                                  is_active: prod.is_active,
+                                });
+                                setShowProductModal(true);
                               }}
-                              className="bg-amber-600/20 border border-amber-600/50 text-amber-300 hover:bg-amber-600/30 px-2.5 py-1 rounded"
+                              className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1 rounded"
                             >
-                              + Kode
+                              Edit
                             </button>
-                          )}
-                          <button
-                            onClick={() => {
-                              setProductForm({
-                                id: prod.id,
-                                sku: prod.sku,
-                                name: prod.name,
-                                category: prod.category,
-                                description: prod.description || '',
-                                delivery_type: prod.delivery_type,
-                                price: prod.price,
-                                wholesale_min_qty: prod.wholesale_min_qty || 0,
-                                wholesale_price: prod.wholesale_price || '',
-                                thumbnail_url: prod.thumbnail_url || '',
-                                file_r2_key: prod.file_r2_key || '',
-                                stock_count: prod.stock_count,
-                                is_active: prod.is_active,
-                              });
-                              setShowProductModal(true);
-                            }}
-                            className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1 rounded"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            onClick={() => handleDeleteProduct(prod)}
-                            className="bg-red-950 hover:bg-red-900 text-red-300 px-2.5 py-1 rounded"
-                          >
-                            Hapus
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                            <button
+                              onClick={() => handleDeleteProduct(prod)}
+                              className="bg-red-950 hover:bg-red-900 text-red-300 px-2.5 py-1 rounded"
+                            >
+                              Hapus
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1125,7 +1254,6 @@ export default function AdminDashboardPage() {
         {/* ================================================================== */}
         {activeTab === 'chat' && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 h-[75vh]">
-            {/* Daftar Pembeli */}
             <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-y-auto">
               <div className="p-3 border-b border-slate-800 font-bold text-xs uppercase text-slate-400">
                 Inbox Pesan Pembeli
@@ -1157,7 +1285,6 @@ export default function AdminDashboardPage() {
               )}
             </div>
 
-            {/* Ruang Percakapan */}
             <div className="md:col-span-2 bg-slate-900 border border-slate-800 rounded-xl flex flex-col overflow-hidden">
               {!selectedRoomUser ? (
                 <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
@@ -1184,14 +1311,13 @@ export default function AdminDashboardPage() {
                             isAdminMsg ? 'ml-auto items-end' : 'mr-auto items-start'
                           }`}
                         >
-                          {/* Kartu Konteks Produk jika pembeli bertanya dari halaman produk */}
                           {msg.products && (
                             <div className="mb-1 bg-slate-800 border border-slate-700 rounded-lg p-2 flex items-center gap-2.5 text-xs">
                               {msg.products.thumbnail_url && (
                                 <img
                                   src={msg.products.thumbnail_url}
                                   alt={msg.products.name}
-                                  className="w-10 h-10 rounded object-cover"
+                                  className="w-10 h-10 rounded object-contain bg-slate-900"
                                 />
                               )}
                               <div>
@@ -1236,7 +1362,6 @@ export default function AdminDashboardPage() {
                     <div ref={chatBottomRef} />
                   </div>
 
-                  {/* Quick Replies */}
                   <div className="px-3 py-2 border-t border-slate-800 flex gap-1.5 overflow-x-auto bg-slate-900">
                     {QUICK_REPLIES.map((qr, idx) => (
                       <button
@@ -1250,7 +1375,6 @@ export default function AdminDashboardPage() {
                     ))}
                   </div>
 
-                  {/* Input Balasan */}
                   <form
                     onSubmit={(e) => handleSendAdminChat(e, null)}
                     className="p-3 border-t border-slate-800 flex items-center gap-2 bg-slate-900"
@@ -1350,7 +1474,7 @@ export default function AdminDashboardPage() {
                             <img
                               src={img}
                               alt="Foto ulasan"
-                              className="w-16 h-16 rounded-lg object-cover border border-slate-700"
+                              className="w-16 h-16 rounded-lg object-contain bg-slate-800 border border-slate-700"
                             />
                           </a>
                         ))}
@@ -1475,13 +1599,13 @@ export default function AdminDashboardPage() {
       </main>
 
       {/* ==================================================================== */}
-      {/* MODAL TAMBAH / EDIT PRODUK                                           */}
+      {/* MODAL TAMBAH / EDIT PRODUK (MAKS. 8 FOTO)                           */}
       {/* ==================================================================== */}
       {showProductModal && (
         <div className="fixed inset-0 z-40 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveProduct}
-            className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-xl p-5 space-y-3 text-xs my-auto"
+            className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-xl p-5 space-y-3 text-xs my-auto max-h-[90vh] overflow-y-auto"
           >
             <div className="flex justify-between items-center border-b border-slate-800 pb-2">
               <h3 className="text-sm font-bold">
@@ -1595,28 +1719,81 @@ export default function AdminDashboardPage() {
               </div>
             </div>
 
-            <div>
-              <label className="block text-slate-400 mb-1">Foto Produk</label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={productForm.thumbnail_url}
-                  onChange={(e) =>
-                    setProductForm({ ...productForm, thumbnail_url: e.target.value })
-                  }
-                  placeholder="URL foto atau klik Upload Foto..."
-                  className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
-                />
-                <label className="bg-sky-700 hover:bg-sky-600 text-white font-semibold px-3 py-2 rounded-lg cursor-pointer">
-                  {uploadingField === 'thumbnail' ? 'Uploading...' : 'Upload Foto'}
+            {/* Multi-Foto Produk (Maks. 8 Gambar) */}
+            <div className="space-y-2 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-slate-300 font-semibold">
+                  Foto Produk ({formImages.length}/{MAX_PRODUCT_IMAGES} — maks. 8 gambar)
+                </label>
+                <label className="bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-semibold px-3 py-1.5 rounded-lg cursor-pointer whitespace-nowrap">
+                  {uploadingField === 'thumbnail'
+                    ? 'Mengunggah...'
+                    : formImages.length >= MAX_PRODUCT_IMAGES
+                      ? 'Penuh (8/8)'
+                      : '+ Upload Foto (Bisa Banyak)'}
                   <input
                     type="file"
                     accept="image/*"
-                    onChange={(e) => handleProductAssetUpload(e, 'thumbnail')}
+                    multiple
+                    disabled={uploadingField === 'thumbnail' || formImages.length >= MAX_PRODUCT_IMAGES}
+                    onChange={handleProductImagesUpload}
                     className="hidden"
                   />
                 </label>
               </div>
+
+              <input
+                type="text"
+                value={productForm.thumbnail_url}
+                onChange={(e) =>
+                  setProductForm({ ...productForm, thumbnail_url: e.target.value })
+                }
+                placeholder="URL foto utama (otomatis terisi dari foto pertama jika dikosongkan)"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+              />
+
+              {formImages.length > 0 && (
+                <div className="grid grid-cols-4 gap-2 pt-1">
+                  {formImages.map((imgUrl, idx) => {
+                    const isMain = (productForm.thumbnail_url || formImages[0]) === imgUrl;
+                    return (
+                      <div
+                        key={`${imgUrl}-${idx}`}
+                        className={`rounded-lg p-1.5 border bg-slate-900 flex flex-col justify-between ${
+                          isMain ? 'border-emerald-500' : 'border-slate-700'
+                        }`}
+                      >
+                        <img
+                          src={imgUrl}
+                          alt={`Foto ${idx + 1}`}
+                          className="w-full h-20 object-contain bg-slate-800 rounded"
+                        />
+                        <div className="text-[10px] text-slate-300 mt-1 truncate">
+                          #{idx + 1} {isMain ? '• Utama' : ''}
+                        </div>
+                        <div className="flex gap-1 mt-1">
+                          {!isMain && (
+                            <button
+                              type="button"
+                              onClick={() => handleSetMainProductImage(imgUrl)}
+                              className="flex-1 bg-slate-800 hover:bg-slate-700 text-[10px] py-0.5 rounded text-emerald-300"
+                            >
+                              Utama
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveProductImage(imgUrl)}
+                            className="flex-1 bg-red-950 hover:bg-red-900 text-[10px] py-0.5 rounded text-red-300"
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {productForm.delivery_type === 'download_file' && (
@@ -1638,7 +1815,7 @@ export default function AdminDashboardPage() {
                     {uploadingField === 'digital' ? 'Uploading...' : 'Upload File'}
                     <input
                       type="file"
-                      onChange={(e) => handleProductAssetUpload(e, 'digital')}
+                      onChange={handleProductDigitalUpload}
                       className="hidden"
                     />
                   </label>
