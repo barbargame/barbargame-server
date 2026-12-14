@@ -1,6 +1,20 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin, verifyAdminHeader } from '@/lib/supabase';
 
+function normalizeImages(rawList, fallbackThumbnail = null) {
+  const source = Array.isArray(rawList) ? rawList : [];
+  const cleaned = source
+    .filter((u) => typeof u === 'string' && u.trim().length > 0)
+    .map((u) => u.trim())
+    .slice(0, 8);
+
+  if (cleaned.length === 0 && typeof fallbackThumbnail === 'string' && fallbackThumbnail.trim()) {
+    cleaned.push(fallbackThumbnail.trim());
+  }
+
+  return cleaned.slice(0, 8);
+}
+
 export async function GET(request) {
   try {
     const { searchParams } = new URL(request.url);
@@ -55,25 +69,35 @@ export async function POST(request) {
     if (Array.isArray(body.items)) {
       const rows = body.items
         .filter((item) => item.sku && item.name)
-        .map((item) => ({
-          sku: String(item.sku).trim().toUpperCase(),
-          name: String(item.name).trim(),
-          category: String(item.category || 'Umum').trim(),
-          description: item.description ? String(item.description) : '',
-          delivery_type: ['voucher_code', 'download_file', 'manual_process'].includes(
-            item.delivery_type
-          )
-            ? item.delivery_type
-            : 'voucher_code',
-          price: Number(item.price || 0),
-          wholesale_min_qty: Number(item.wholesale_min_qty || 0),
-          wholesale_price: item.wholesale_price ? Number(item.wholesale_price) : null,
-          thumbnail_url: item.thumbnail_url || null,
-          file_r2_key: item.file_r2_key || null,
-          stock_count: Number(item.stock_count || 0),
-          is_active: item.is_active !== false,
-          updated_at: new Date().toISOString(),
-        }));
+        .map((item) => {
+          const imgs = normalizeImages(item.image_urls ?? item.gallery_urls, item.thumbnail_url);
+          const thumb =
+            (typeof item.thumbnail_url === 'string' && item.thumbnail_url.trim()) ||
+            imgs[0] ||
+            null;
+
+          return {
+            sku: String(item.sku).trim().toUpperCase(),
+            name: String(item.name).trim(),
+            category: String(item.category || 'Umum').trim(),
+            description: item.description ? String(item.description) : '',
+            delivery_type: ['voucher_code', 'download_file', 'manual_process'].includes(
+              item.delivery_type
+            )
+              ? item.delivery_type
+              : 'voucher_code',
+            price: Number(item.price || 0),
+            wholesale_min_qty: Number(item.wholesale_min_qty || 0),
+            wholesale_price: item.wholesale_price ? Number(item.wholesale_price) : null,
+            thumbnail_url: thumb,
+            gallery_urls: imgs,
+            image_urls: imgs,
+            file_r2_key: item.file_r2_key || null,
+            stock_count: Number(item.stock_count || 0),
+            is_active: item.is_active !== false,
+            updated_at: new Date().toISOString(),
+          };
+        });
 
       const { data, error } = await supabaseAdmin
         .from('products')
@@ -84,7 +108,13 @@ export async function POST(request) {
       return NextResponse.json({ imported: data.length, items: data }, { status: 201 });
     }
 
-    // Mode 2: Tambah Produk Satuan
+    // Mode 2: Tambah Produk Satuan (maks. 8 foto)
+    const imgs = normalizeImages(body.image_urls ?? body.gallery_urls, body.thumbnail_url);
+    const thumb =
+      (typeof body.thumbnail_url === 'string' && body.thumbnail_url.trim()) ||
+      imgs[0] ||
+      null;
+
     const payload = {
       sku: String(body.sku || '').trim().toUpperCase(),
       name: String(body.name || '').trim(),
@@ -94,8 +124,9 @@ export async function POST(request) {
       price: Number(body.price || 0),
       wholesale_min_qty: Number(body.wholesale_min_qty || 0),
       wholesale_price: body.wholesale_price ? Number(body.wholesale_price) : null,
-      thumbnail_url: body.thumbnail_url || null,
-      gallery_urls: Array.isArray(body.gallery_urls) ? body.gallery_urls : [],
+      thumbnail_url: thumb,
+      gallery_urls: imgs,
+      image_urls: imgs,
       file_r2_key: body.file_r2_key || null,
       stock_count: Number(body.stock_count || 0),
       is_active: body.is_active !== false,
